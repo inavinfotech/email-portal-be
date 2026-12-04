@@ -86,6 +86,21 @@ class ApplicationService:
 
         return await self.get_application_by_id(app_id)
 
+    async def regenerate_secret(self, app_id: str) -> Tuple[Optional[dict], Optional[str]]:
+        existing = await self.get_application_by_id(app_id)
+        if not existing:
+            return None, None
+        plain_secret = generate_api_secret()
+        hashed_secret = get_secret_hash(plain_secret)
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        async with db_helper.get_db_connection() as db:
+            await db.execute(
+                "UPDATE applications SET api_secret = ?, updated_at = ? WHERE id = ?",
+                (hashed_secret, now, app_id),
+            )
+            await db.commit()
+        return await self.get_application_by_id(app_id), plain_secret
+
     async def delete_application(self, app_id: str) -> bool:
         async with db_helper.get_db_connection() as db:
             cursor = await db.execute("DELETE FROM applications WHERE id = ?", (app_id,))

@@ -1,4 +1,5 @@
 import base64
+from functools import lru_cache
 import json
 import uuid
 import datetime
@@ -9,16 +10,21 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from app.db.database import db_helper
 from app.core.config import settings
 
-def _get_cipher():
-    # Derive 32-byte key from SECRET_KEY
+
+@lru_cache(maxsize=4)
+def _build_cipher(secret_key: str) -> Fernet:
     kdf = PBKDF2HMAC(
         algorithm=hashes.SHA256(),
         length=32,
         salt=b"svarp_email_portal_salt",
         iterations=100000,
     )
-    key = base64.urlsafe_b64encode(kdf.derive(settings.SECRET_KEY.encode()))
+    key = base64.urlsafe_b64encode(kdf.derive(secret_key.encode()))
     return Fernet(key)
+
+
+def _get_cipher() -> Fernet:
+    return _build_cipher(settings.SECRET_KEY)
 
 def encrypt_password(plain: str) -> str:
     cipher = _get_cipher()

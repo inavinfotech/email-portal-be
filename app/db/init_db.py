@@ -244,6 +244,9 @@ BUILTIN_TEMPLATES = [
 
 async def init_db():
     async with db_helper.get_db_connection() as db:
+        await db.execute("PRAGMA journal_mode=WAL;")
+        await db.execute("PRAGMA synchronous=NORMAL;")
+        await db.execute("PRAGMA cache_size=-64000;")
         # 1. smtp_configs table
         await db.execute("""
         CREATE TABLE IF NOT EXISTS smtp_configs (
@@ -349,6 +352,10 @@ async def init_db():
         );
         """)
 
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_email_logs_created_at ON email_logs(created_at DESC);")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_email_logs_status ON email_logs(status);")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_email_logs_app_id ON email_logs(app_id);")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_otp_lookup ON otp_records(identifier, purpose, is_verified);")
         await db.commit()
 
         # Seed built-in templates if not existing
@@ -375,4 +382,8 @@ async def init_db():
                     now,
                     now
                 ))
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_email_logs_created_at ON email_logs(created_at DESC);")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_email_logs_status ON email_logs(status);")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_email_logs_app_id ON email_logs(app_id);")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_otp_lookup ON otp_records(identifier, purpose, is_verified);")
         await db.commit()

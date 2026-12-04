@@ -45,22 +45,14 @@ async def send_raw_email(req: SendRawEmailRequest, current_client: dict = Depend
 @router.post("/bulk")
 async def send_bulk_emails(req: SendBulkEmailRequest, current_client: dict = Depends(get_authenticated_user)):
     app_id = current_client.get("id") if current_client.get("type") != "user" else None
-    results = []
-    for recipient in req.recipients:
-        try:
-            res = await email_service.send_templated_email(
-                template_slug=req.template_slug,
-                to_email=recipient.to_email,
-                to_name=recipient.to_name,
-                cc=recipient.cc,
-                bcc=recipient.bcc,
-                variables=recipient.variables,
-                app_id=app_id,
-                metadata=req.metadata
-            )
-            results.append(res)
-        except Exception as e:
-            results.append({"status": "failed", "recipient": recipient.to_email, "error": str(e)})
-
-    return {"total": len(req.recipients), "results": results}
+    try:
+        results = await email_service.send_bulk_templated(
+            template_slug=req.template_slug,
+            recipients=req.recipients,
+            app_id=app_id,
+            metadata=req.metadata,
+        )
+        return {"total": len(req.recipients), "results": results}
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
 

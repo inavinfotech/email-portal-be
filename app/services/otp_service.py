@@ -1,5 +1,5 @@
 import hashlib
-import random
+import logging
 import secrets
 import uuid
 import datetime
@@ -7,6 +7,8 @@ from typing import Optional, Union, List
 from app.db.database import db_helper
 from app.core.config import settings
 from app.services.email_service import email_service
+
+logger = logging.getLogger("uvicorn.error")
 
 def _hash_otp(code: str) -> str:
     return hashlib.sha256(code.encode()).hexdigest()
@@ -37,7 +39,7 @@ class OTPService:
         if custom_code and custom_code.strip():
             raw_code = custom_code.strip()
         else:
-            raw_code = "".join([str(random.randint(0, 9)) for _ in range(settings.OTP_LENGTH)])
+            raw_code = "".join([str(secrets.randbelow(10)) for _ in range(settings.OTP_LENGTH)])
         hashed_code = _hash_otp(raw_code)
 
         now_dt = datetime.datetime.now(datetime.timezone.utc)
@@ -49,7 +51,7 @@ class OTPService:
         async with db_helper.get_db_connection() as db:
             # Invalidate previous unverified OTPs for this identifier + purpose
             await db.execute("""
-            UPDATE otp_records SET is_verified = 0 WHERE identifier = ? AND purpose = ? AND is_verified = 0
+            UPDATE otp_records SET is_verified = -1 WHERE identifier = ? AND purpose = ? AND is_verified = 0
             """, (identifier, purpose))
 
             await db.execute("""

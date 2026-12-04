@@ -235,28 +235,179 @@ class EmailService:
                 result.append(d)
             return result
 
-    async def get_log_stats(self) -> dict:
+    async def send_bulk_templated(
+        self,
+        template_slug: str,
+        recipients: list,
+        app_id: Optional[str] = None,
+        metadata: Optional[dict] = None,
+    ) -> list:
+        """Send bulk templated emails reusing a single SMTP connection across recipients."""
+        template = await template_service.get_template_by_slug(template_slug)
+        if not template:
+            raise ValueError(f"Template with slug '{template_slug}' not found.")
+
+        smtp_config = None
+        if app_id:
+            app_record = await application_service.get_application_by_id(app_id)
+            if app_record and app_record.get("smtp_config_id"):
+                smtp_config = await smtp_service.get_smtp_config(
+                    app_record["smtp_config_id"], include_decrypted_password=True
+                )
+        if not smtp_config:
+            smtp_config = await smtp_service.get_default_smtp_config(include_decrypted_password=True)
+        if not smtp_config:
+            raise RuntimeError("No active SMTP configuration found in dashboard settings.")
+
+        results = []
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        smtp = aiosmtplib.SMTP(
+            hostname=smtp_config["host"],
+            port=smtp_config["port"],
+            use_tls=smtp_config["use_ssl"],
+            start_tls=smtp_config["use_tls"] if not smtp_config["use_ssl"] else False,
+            timeout=20,
+        )
+        connected = False
+        try:
+            await smtp.connect()
+            await smtp.login(smtp_config["username"], smtp_config["plain_password"])
+            connected = True
+        except Exception as conn_err:
+            logger.error(f"Bulk SMTP connection failed: {conn_err}")
+
+        log_rows = []
+        for rec in recipients:
+            log_id = str(uuid.uuid4())
+            rendered = template_service.render_template(template, rec.variables or {})
+            cc_str = _normalize_recipients(rec.cc)
+            bcc_str = _normalize_recipients(rec.bcc)
+            msg = EmailMessage()
+            msg["From"] = f"{smtp_config['from_name']} <{smtp_config['from_email']}>"
+            msg["To"] = f"{rec.to_name} <{rec.to_email}>" if rec.to_name else rec.to_email
+            if cc_str:
+                msg["Cc"] = cc_str
+            if bcc_str:
+                msg["Bcc"] = bcc_str
+            msg["Subject"] = rendered["subject"]
+            if rendered["text_body"]:
+                msg.set_content(rendered["text_body"])
+                msg.add_alternative(rendered["html_body"], subtype="html")
+            else:
+                msg.set_content(rendered["html_body"], subtype="html")
+
+            status = "sent" if connected else "failed"
+            err_msg = None if connected else "SMTP connection failed"
+            if connected:
+                try:
+                    await smtp.send_message(msg)
+                except Exception as send_err:
+                    status = "failed"
+                    err_msg = str(send_err)
+            log_rows.append(
+                (
+                    log_id, app_id, template["id"], smtp_config["id"],
+                    rec.to_email, rec.to_name, cc_str, bcc_str,
+                    rendered["subject"], status, err_msg,
+                    json.dumps(metadata or {}), now if status == "sent" else None, now,
+                )
+            )
+            results.append(
+                {
+                    "status": status,
+                    "log_id": log_id,
+                    "recipient": rec.to_email,
+                    "message": "Email sent successfully" if status == "sent" else f"Email failed: {err_msg}",
+                }
+            )
+
+        if connected:
+            try:
+                await smtp.quit()
+            except Exception:
+                pass
+
+        if log_rows:
+            async with db_helper.get_db_connection() as db:
+                await db.executemany(
+                    """
+                    INSERT INTO email_logs (
+                        id, app_id, template_id, smtp_config_id, recipient_email, recipient_name,
+                        cc, bcc, subject, status, error_message, metadata, sent_at, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    log_rows,
+                )
+                await db.commit()
+
+        return results
+
+    async def count_logs(
+        self,
+        app_id: Optional[str] = None,
+        status: Optional[str] = None,
+        search: Optional[str] = None,
+    ) -> int:
         async with db_helper.get_db_connection() as db:
-            cursor = await db.execute("SELECT COUNT(*) as total FROM email_logs")
-            total = (await cursor.fetchone())["total"]
+            query = "SELECT COUNT(*) FROM email_logs el LEFT JOIN applications a ON el.app_id = a.id WHERE 1=1"
+            params = []
+            if app_id:
+                query += " AND el.app_id = ?"
+                params.append(app_id)
+            if status:
+                query += " AND el.status = ?"
+                params.append(status)
+            if search:
+                query += " AND (el.recipient_email LIKE ? OR el.subject LIKE ? OR a.name LIKE ? OR a.api_key LIKE ? OR el.cc LIKE ? OR el.bcc LIKE ?)"
+                term = f"%{search}%"
+                params.extend([term] * 6)
+            cursor = await db.execute(query, params)
+            row = await cursor.fetchone()
+            return int(row[0] if row else 0)
 
-            cursor = await db.execute("SELECT COUNT(*) as sent FROM email_logs WHERE status = 'sent'")
-            sent = (await cursor.fetchone())["sent"]
-
-            cursor = await db.execute("SELECT COUNT(*) as failed FROM email_logs WHERE status = 'failed'")
-            failed = (await cursor.fetchone())["failed"]
-
-            # Today stats
-            today_start = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d 00:00:00")
-            cursor = await db.execute("SELECT COUNT(*) as today FROM email_logs WHERE created_at >= ?", (today_start,))
-            today = (await cursor.fetchone())["today"]
+    async def get_log_stats(self) -> dict:
+        today_start = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d 00:00:00")
+        async with db_helper.get_db_connection() as db:
+            cursor = await db.execute(
+                """
+                SELECT
+                    COUNT(*) AS total,
+                    COALESCE(SUM(CASE WHEN status = 'sent' THEN 1 ELSE 0 END), 0) AS sent,
+                    COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed,
+                    COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0) AS today
+                FROM email_logs
+                """,
+                (today_start,),
+            )
+            row = await cursor.fetchone()
+            total = int(row["total"] or 0)
+            sent = int(row["sent"] or 0)
+            failed = int(row["failed"] or 0)
+            today = int(row["today"] or 0)
 
             return {
                 "total_emails": total,
                 "total_sent": sent,
                 "total_failed": failed,
                 "sent_today": today,
-                "success_rate": round((sent / total * 100), 1) if total > 0 else 100.0
+                "success_rate": round((sent / total * 100), 1) if total > 0 else 100.0,
             }
+
+    async def get_dashboard_summary(self) -> dict:
+        stats = await self.get_log_stats()
+        async with db_helper.get_db_connection() as db:
+            t_count = (await (await db.execute("SELECT COUNT(*) FROM email_templates")).fetchone())[0]
+            a_count = (await (await db.execute("SELECT COUNT(*) FROM applications")).fetchone())[0]
+            smtp_row = await (
+                await db.execute("SELECT id, name, host, from_email, is_default FROM smtp_configs WHERE is_active = 1 ORDER BY is_default DESC LIMIT 1")
+            ).fetchone()
+        recent = await self.list_logs(limit=6, offset=0)
+        return {
+            **stats,
+            "template_count": int(t_count or 0),
+            "app_count": int(a_count or 0),
+            "active_smtp": dict(smtp_row) if smtp_row else None,
+            "recent_logs": recent,
+        }
 
 email_service = EmailService()
