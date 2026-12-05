@@ -49,7 +49,7 @@ app = FastAPI(
 )
 
 app.add_middleware(StructuredLoggingMiddleware)
-apply_standard_middleware(app, cors_origins=settings.ALLOWED_ORIGINS, rate_limit_rpm=400)
+apply_standard_middleware(app, rate_limit_rpm=400)
 
 # Exception Handlers
 app.add_exception_handler(Exception, global_exception_handler)
