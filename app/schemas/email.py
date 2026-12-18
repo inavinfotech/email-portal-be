@@ -8,6 +8,7 @@ class SendTemplatedEmailRequest(BaseModel):
     cc: Optional[Union[List[str], str]] = None
     bcc: Optional[Union[List[str], str]] = None
     variables: Dict[str, Any] = {}
+    smtp_config_id: Optional[str] = None
     metadata: Optional[Dict[str, Any]] = {}
 
 class SendRawEmailRequest(BaseModel):
@@ -18,6 +19,7 @@ class SendRawEmailRequest(BaseModel):
     subject: str
     html_body: str
     text_body: Optional[str] = ""
+    smtp_config_id: Optional[str] = None
     metadata: Optional[Dict[str, Any]] = {}
 
 class BulkRecipient(BaseModel):
@@ -30,6 +32,7 @@ class BulkRecipient(BaseModel):
 class SendBulkEmailRequest(BaseModel):
     template_slug: str
     recipients: List[BulkRecipient]
+    smtp_config_id: Optional[str] = None
     metadata: Optional[Dict[str, Any]] = {}
 
 class EmailSendResponse(BaseModel):

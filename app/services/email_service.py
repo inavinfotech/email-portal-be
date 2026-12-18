@@ -25,6 +25,32 @@ def _normalize_recipients(val: Optional[Union[List[str], str]]) -> Optional[str]
     return None
 
 class EmailService:
+    async def _resolve_smtp_config(
+        self,
+        app_id: Optional[str] = None,
+        smtp_config_id: Optional[str] = None,
+    ) -> Optional[dict]:
+        """Resolve explicit SMTP gateway, app-assigned gateway, or default active gateway."""
+        if smtp_config_id:
+            selected = await smtp_service.get_smtp_config(
+                smtp_config_id, include_decrypted_password=True
+            )
+            if not selected or not selected.get("is_active"):
+                raise ValueError("Selected SMTP gateway was not found or is inactive.")
+            return selected
+
+        smtp_config = None
+        if app_id:
+            app_record = await application_service.get_application_by_id(app_id)
+            if app_record and app_record.get("smtp_config_id"):
+                smtp_config = await smtp_service.get_smtp_config(
+                    app_record["smtp_config_id"], include_decrypted_password=True
+                )
+
+        if not smtp_config:
+            smtp_config = await smtp_service.get_default_smtp_config(include_decrypted_password=True)
+        return smtp_config
+
     async def send_templated_email(
         self,
         template_slug: str,
@@ -34,6 +60,7 @@ class EmailService:
         cc: Optional[Union[List[str], str]] = None,
         bcc: Optional[Union[List[str], str]] = None,
         app_id: Optional[str] = None,
+        smtp_config_id: Optional[str] = None,
         metadata: Optional[dict] = None
     ) -> dict:
         template = await template_service.get_template_by_slug(template_slug)
@@ -51,6 +78,7 @@ class EmailService:
             html_body=rendered["html_body"],
             text_body=rendered["text_body"],
             app_id=app_id,
+            smtp_config_id=smtp_config_id,
             template_id=template["id"],
             metadata=metadata or {}
         )
@@ -65,6 +93,7 @@ class EmailService:
         cc: Optional[Union[List[str], str]] = None,
         bcc: Optional[Union[List[str], str]] = None,
         app_id: Optional[str] = None,
+        smtp_config_id: Optional[str] = None,
         metadata: Optional[dict] = None
     ) -> dict:
         return await self._send_and_log(
@@ -76,6 +105,7 @@ class EmailService:
             html_body=html_body,
             text_body=text_body or "",
             app_id=app_id,
+            smtp_config_id=smtp_config_id,
             template_id=None,
             metadata=metadata or {}
         )
@@ -92,6 +122,7 @@ class EmailService:
         metadata: dict,
         cc: Optional[Union[List[str], str]] = None,
         bcc: Optional[Union[List[str], str]] = None,
+        smtp_config_id: Optional[str] = None,
     ) -> dict:
         log_id = str(uuid.uuid4())
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -99,14 +130,7 @@ class EmailService:
         cc_str = _normalize_recipients(cc)
         bcc_str = _normalize_recipients(bcc)
 
-        smtp_config = None
-        if app_id:
-            app_record = await application_service.get_application_by_id(app_id)
-            if app_record and app_record.get("smtp_config_id"):
-                smtp_config = await smtp_service.get_smtp_config(app_record["smtp_config_id"], include_decrypted_password=True)
-
-        if not smtp_config:
-            smtp_config = await smtp_service.get_default_smtp_config(include_decrypted_password=True)
+        smtp_config = await self._resolve_smtp_config(app_id=app_id, smtp_config_id=smtp_config_id)
 
         if not smtp_config:
             error_msg = "No active SMTP configuration found in dashboard settings."
@@ -240,6 +264,7 @@ class EmailService:
         template_slug: str,
         recipients: list,
         app_id: Optional[str] = None,
+        smtp_config_id: Optional[str] = None,
         metadata: Optional[dict] = None,
     ) -> list:
         """Send bulk templated emails reusing a single SMTP connection across recipients."""
@@ -247,15 +272,7 @@ class EmailService:
         if not template:
             raise ValueError(f"Template with slug '{template_slug}' not found.")
 
-        smtp_config = None
-        if app_id:
-            app_record = await application_service.get_application_by_id(app_id)
-            if app_record and app_record.get("smtp_config_id"):
-                smtp_config = await smtp_service.get_smtp_config(
-                    app_record["smtp_config_id"], include_decrypted_password=True
-                )
-        if not smtp_config:
-            smtp_config = await smtp_service.get_default_smtp_config(include_decrypted_password=True)
+        smtp_config = await self._resolve_smtp_config(app_id=app_id, smtp_config_id=smtp_config_id)
         if not smtp_config:
             raise RuntimeError("No active SMTP configuration found in dashboard settings.")
 
