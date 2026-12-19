@@ -59,11 +59,12 @@ async def _verify_human_bearer(authorization: Optional[str]) -> Optional[dict]:
     token = parts[1].strip()
 
     if get_auth_mode() == "sso":
-        return await verify_sso_token(token)
+        sso_user = await verify_sso_token(token)
+        return {**sso_user, "type": "user"} if sso_user else None
 
     local_user = decode_local_human_token(token)
     if local_user:
-        return local_user
+        return {**local_user, "type": "user"}
 
     from app.auth.security import decode_access_token
     payload = decode_access_token(token)
