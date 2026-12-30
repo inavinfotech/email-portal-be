@@ -1,16 +1,23 @@
+import csv
+import io
 import json
 import uuid
 import datetime
 import logging
 import aiosmtplib
 from email.message import EmailMessage
-from typing import Optional, List, Dict, Any, Union
+from email.utils import formatdate, make_msgid
+from typing import Optional, List, Dict, Any, Union, Callable
+from jinja2 import Template as JinjaTemplate
+from pydantic import TypeAdapter, EmailStr
 from app.db.database import db_helper
+from app.schemas.email import BulkRecipient
 from app.services.smtp_service import smtp_service
 from app.services.template_service import template_service
 from app.services.application_service import application_service
 
 logger = logging.getLogger("uvicorn.error")
+_email_adapter = TypeAdapter(EmailStr)
 
 def _normalize_recipients(val: Optional[Union[List[str], str]]) -> Optional[str]:
     """Normalize a list or string of emails into a clean comma-separated string."""
@@ -110,6 +117,38 @@ class EmailService:
             metadata=metadata or {}
         )
 
+    def _build_email_message(
+        self,
+        smtp_config: dict,
+        to_email: str,
+        to_name: Optional[str],
+        subject: str,
+        html_body: str,
+        text_body: str = "",
+        cc_str: Optional[str] = None,
+        bcc_str: Optional[str] = None,
+    ) -> EmailMessage:
+        """Build a standards-compliant EmailMessage with Date and Message-ID headers."""
+        msg = EmailMessage()
+        from_email = smtp_config["from_email"]
+        domain = from_email.split("@")[-1] if "@" in from_email else "localhost"
+        msg["From"] = f"{smtp_config['from_name']} <{from_email}>"
+        msg["To"] = f"{to_name} <{to_email}>" if to_name else to_email
+        if cc_str:
+            msg["Cc"] = cc_str
+        if bcc_str:
+            msg["Bcc"] = bcc_str
+        msg["Subject"] = subject
+        msg["Date"] = formatdate(localtime=True)
+        msg["Message-ID"] = make_msgid(domain=domain)
+
+        if text_body:
+            msg.set_content(text_body)
+            msg.add_alternative(html_body, subtype="html")
+        else:
+            msg.set_content(html_body, subtype="html")
+        return msg
+
     async def _send_and_log(
         self,
         to_email: str,
@@ -137,21 +176,16 @@ class EmailService:
             await self._create_log(log_id, app_id, template_id, None, to_email, to_name, cc_str, bcc_str, subject, "failed", error_msg, metadata, now)
             raise RuntimeError(error_msg)
 
-        msg = EmailMessage()
-        msg["From"] = f"{smtp_config['from_name']} <{smtp_config['from_email']}>"
-        recipient_header = f"{to_name} <{to_email}>" if to_name else to_email
-        msg["To"] = recipient_header
-        if cc_str:
-            msg["Cc"] = cc_str
-        if bcc_str:
-            msg["Bcc"] = bcc_str
-        msg["Subject"] = subject
-        
-        if text_body:
-            msg.set_content(text_body)
-            msg.add_alternative(html_body, subtype="html")
-        else:
-            msg.set_content(html_body, subtype="html")
+        msg = self._build_email_message(
+            smtp_config=smtp_config,
+            to_email=to_email,
+            to_name=to_name,
+            subject=subject,
+            html_body=html_body,
+            text_body=text_body,
+            cc_str=cc_str,
+            bcc_str=bcc_str,
+        )
 
         status = "sent"
         error_message = None
@@ -259,25 +293,81 @@ class EmailService:
                 result.append(d)
             return result
 
-    async def send_bulk_templated(
+    def parse_bulk_csv(
         self,
-        template_slug: str,
-        recipients: list,
-        app_id: Optional[str] = None,
-        smtp_config_id: Optional[str] = None,
-        metadata: Optional[dict] = None,
-    ) -> list:
-        """Send bulk templated emails reusing a single SMTP connection across recipients."""
-        template = await template_service.get_template_by_slug(template_slug)
-        if not template:
-            raise ValueError(f"Template with slug '{template_slug}' not found.")
+        csv_text: str,
+        default_variables: Optional[Dict[str, Any]] = None,
+    ) -> List[BulkRecipient]:
+        """Parse an uploaded CSV string into validated BulkRecipient records."""
+        cleaned = csv_text.lstrip("\ufeff").strip()
+        if not cleaned:
+            raise ValueError("Uploaded CSV file is empty.")
 
-        smtp_config = await self._resolve_smtp_config(app_id=app_id, smtp_config_id=smtp_config_id)
-        if not smtp_config:
-            raise RuntimeError("No active SMTP configuration found in dashboard settings.")
+        reader = csv.DictReader(io.StringIO(cleaned))
+        if not reader.fieldnames:
+            raise ValueError("CSV file must include a header row (e.g. to_email).")
 
-        results = []
-        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        field_map = {f.strip().lower(): f for f in reader.fieldnames if f and f.strip()}
+        email_col = (
+            field_map.get("to_email")
+            or field_map.get("email")
+            or field_map.get("recipient_email")
+            or field_map.get("mail")
+        )
+        if not email_col:
+            raise ValueError("CSV must contain a 'to_email' or 'email' column.")
+
+        name_col = (
+            field_map.get("to_name")
+            or field_map.get("name")
+            or field_map.get("recipient_name")
+            or field_map.get("full_name")
+        )
+        cc_col = field_map.get("cc")
+        bcc_col = field_map.get("bcc")
+        reserved_cols = {c for c in (email_col, name_col, cc_col, bcc_col) if c}
+
+        defaults = default_variables or {}
+        recipients: List[BulkRecipient] = []
+        seen_emails = set()
+
+        for row_idx, row in enumerate(reader, start=2):
+            raw_email = (row.get(email_col) or "").strip()
+            if not raw_email:
+                continue
+            try:
+                valid_email = str(_email_adapter.validate_python(raw_email))
+            except Exception:
+                raise ValueError(f"Invalid email address '{raw_email}' on CSV row {row_idx}.")
+
+            email_key = valid_email.lower()
+            if email_key in seen_emails:
+                continue
+            seen_emails.add(email_key)
+
+            row_vars = dict(defaults)
+            for col in reader.fieldnames:
+                if not col or col in reserved_cols:
+                    continue
+                val = (row.get(col) or "").strip()
+                if val != "":
+                    row_vars[col.strip()] = val
+
+            recipients.append(
+                BulkRecipient(
+                    to_email=valid_email,
+                    to_name=(row.get(name_col) or "").strip() or None if name_col else None,
+                    cc=(row.get(cc_col) or "").strip() or None if cc_col else None,
+                    bcc=(row.get(bcc_col) or "").strip() or None if bcc_col else None,
+                    variables=row_vars,
+                )
+            )
+
+        if not recipients:
+            raise ValueError("No valid recipients found in the uploaded CSV.")
+        return recipients
+
+    async def _connect_bulk_smtp(self, smtp_config: dict) -> tuple[Optional[aiosmtplib.SMTP], Optional[str]]:
         smtp = aiosmtplib.SMTP(
             hostname=smtp_config["host"],
             port=smtp_config["port"],
@@ -285,45 +375,98 @@ class EmailService:
             start_tls=smtp_config["use_tls"] if not smtp_config["use_ssl"] else False,
             timeout=20,
         )
-        connected = False
         try:
             await smtp.connect()
             await smtp.login(smtp_config["username"], smtp_config["plain_password"])
-            connected = True
+            return smtp, None
         except Exception as conn_err:
             logger.error(f"Bulk SMTP connection failed: {conn_err}")
+            return None, str(conn_err)
 
+    async def _send_bulk_messages(
+        self,
+        recipients: list,
+        render_fn: Callable[[dict], dict],
+        template_id: Optional[str] = None,
+        app_id: Optional[str] = None,
+        smtp_config_id: Optional[str] = None,
+        metadata: Optional[dict] = None,
+    ) -> list:
+        """Send a batch of rendered emails, reusing an SMTP connection and logging every row."""
+        if not recipients:
+            raise ValueError("At least one recipient is required for bulk email sending.")
+
+        smtp_config = await self._resolve_smtp_config(app_id=app_id, smtp_config_id=smtp_config_id)
+        if not smtp_config:
+            raise RuntimeError("No active SMTP configuration found in dashboard settings.")
+
+        smtp, conn_err = await self._connect_bulk_smtp(smtp_config)
+        results = []
         log_rows = []
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+
         for rec in recipients:
             log_id = str(uuid.uuid4())
-            rendered = template_service.render_template(template, rec.variables or {})
             cc_str = _normalize_recipients(rec.cc)
             bcc_str = _normalize_recipients(rec.bcc)
-            msg = EmailMessage()
-            msg["From"] = f"{smtp_config['from_name']} <{smtp_config['from_email']}>"
-            msg["To"] = f"{rec.to_name} <{rec.to_email}>" if rec.to_name else rec.to_email
-            if cc_str:
-                msg["Cc"] = cc_str
-            if bcc_str:
-                msg["Bcc"] = bcc_str
-            msg["Subject"] = rendered["subject"]
-            if rendered["text_body"]:
-                msg.set_content(rendered["text_body"])
-                msg.add_alternative(rendered["html_body"], subtype="html")
-            else:
-                msg.set_content(rendered["html_body"], subtype="html")
 
-            status = "sent" if connected else "failed"
-            err_msg = None if connected else "SMTP connection failed"
-            if connected:
+            try:
+                rendered = render_fn(rec.variables or {})
+            except Exception as render_err:
+                err_msg = f"Template rendering failed: {render_err}"
+                log_rows.append(
+                    (
+                        log_id, app_id, template_id, smtp_config["id"],
+                        rec.to_email, rec.to_name, cc_str, bcc_str,
+                        "(Render Error)", "failed", err_msg,
+                        json.dumps(metadata or {}), None, now,
+                    )
+                )
+                results.append(
+                    {
+                        "status": "failed",
+                        "log_id": log_id,
+                        "recipient": rec.to_email,
+                        "message": f"Email failed: {err_msg}",
+                    }
+                )
+                continue
+
+            msg = self._build_email_message(
+                smtp_config=smtp_config,
+                to_email=rec.to_email,
+                to_name=rec.to_name,
+                subject=rendered["subject"],
+                html_body=rendered["html_body"],
+                text_body=rendered.get("text_body") or "",
+                cc_str=cc_str,
+                bcc_str=bcc_str,
+            )
+
+            status = "sent" if smtp else "failed"
+            err_msg = None if smtp else f"SMTP connection failed: {conn_err}"
+            if smtp:
                 try:
                     await smtp.send_message(msg)
                 except Exception as send_err:
-                    status = "failed"
-                    err_msg = str(send_err)
+                    # Attempt one reconnect if the socket dropped mid-batch
+                    if not smtp.is_connected:
+                        smtp, re_err = await self._connect_bulk_smtp(smtp_config)
+                        if smtp:
+                            try:
+                                await smtp.send_message(msg)
+                                send_err = None
+                            except Exception as retry_err:
+                                send_err = retry_err
+                        else:
+                            send_err = re_err or send_err
+                    if send_err is not None:
+                        status = "failed"
+                        err_msg = str(send_err)
+
             log_rows.append(
                 (
-                    log_id, app_id, template["id"], smtp_config["id"],
+                    log_id, app_id, template_id, smtp_config["id"],
                     rec.to_email, rec.to_name, cc_str, bcc_str,
                     rendered["subject"], status, err_msg,
                     json.dumps(metadata or {}), now if status == "sent" else None, now,
@@ -338,7 +481,7 @@ class EmailService:
                 }
             )
 
-        if connected:
+        if smtp:
             try:
                 await smtp.quit()
             except Exception:
@@ -358,6 +501,59 @@ class EmailService:
                 await db.commit()
 
         return results
+
+    async def send_bulk_templated(
+        self,
+        template_slug: str,
+        recipients: list,
+        app_id: Optional[str] = None,
+        smtp_config_id: Optional[str] = None,
+        metadata: Optional[dict] = None,
+    ) -> list:
+        """Send bulk templated emails reusing a single SMTP connection across recipients."""
+        template = await template_service.get_template_by_slug(template_slug)
+        if not template:
+            raise ValueError(f"Template with slug '{template_slug}' not found.")
+
+        return await self._send_bulk_messages(
+            recipients=recipients,
+            render_fn=lambda vars_: template_service.render_template(template, vars_),
+            template_id=template["id"],
+            app_id=app_id,
+            smtp_config_id=smtp_config_id,
+            metadata=metadata,
+        )
+
+    async def send_bulk_raw(
+        self,
+        subject: str,
+        html_body: str,
+        text_body: str,
+        recipients: list,
+        app_id: Optional[str] = None,
+        smtp_config_id: Optional[str] = None,
+        metadata: Optional[dict] = None,
+    ) -> list:
+        """Send bulk raw HTML emails, optionally interpolating {{variable}} placeholders."""
+        subject_tmpl = JinjaTemplate(subject)
+        html_tmpl = JinjaTemplate(html_body)
+        text_tmpl = JinjaTemplate(text_body or "")
+
+        def _render(vars_: dict) -> dict:
+            return {
+                "subject": subject_tmpl.render(**vars_),
+                "html_body": html_tmpl.render(**vars_),
+                "text_body": text_tmpl.render(**vars_),
+            }
+
+        return await self._send_bulk_messages(
+            recipients=recipients,
+            render_fn=_render,
+            template_id=None,
+            app_id=app_id,
+            smtp_config_id=smtp_config_id,
+            metadata=metadata,
+        )
 
     async def count_logs(
         self,

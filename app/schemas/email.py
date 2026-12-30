@@ -1,4 +1,4 @@
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, EmailStr, Field
 from typing import Dict, Any, Optional, List, Union
 
 class SendTemplatedEmailRequest(BaseModel):
@@ -31,9 +31,29 @@ class BulkRecipient(BaseModel):
 
 class SendBulkEmailRequest(BaseModel):
     template_slug: str
-    recipients: List[BulkRecipient]
+    recipients: List[BulkRecipient] = Field(..., min_length=1)
     smtp_config_id: Optional[str] = None
     metadata: Optional[Dict[str, Any]] = {}
+
+class SendBulkRawEmailRequest(BaseModel):
+    subject: str
+    html_body: str
+    text_body: Optional[str] = ""
+    recipients: List[BulkRecipient] = Field(..., min_length=1)
+    smtp_config_id: Optional[str] = None
+    metadata: Optional[Dict[str, Any]] = {}
+
+class BulkRecipientResult(BaseModel):
+    status: str
+    log_id: str
+    recipient: str
+    message: str
+
+class BulkEmailResponse(BaseModel):
+    total: int
+    sent_count: int
+    failed_count: int
+    results: List[BulkRecipientResult]
 
 class EmailSendResponse(BaseModel):
     status: str
