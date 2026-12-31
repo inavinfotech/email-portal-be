@@ -7,7 +7,7 @@ import logging
 import aiosmtplib
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
-from typing import Optional, List, Dict, Any, Union, Callable
+from typing import Optional, List, Dict, Any, Union, Callable, AsyncIterator
 from jinja2 import Template as JinjaTemplate
 from pydantic import TypeAdapter, EmailStr
 from app.db.database import db_helper
@@ -383,123 +383,217 @@ class EmailService:
             logger.error(f"Bulk SMTP connection failed: {conn_err}")
             return None, str(conn_err)
 
-    async def _send_bulk_messages(
+    async def _prepare_bulk_smtp(
         self,
         recipients: list,
-        render_fn: Callable[[dict], dict],
-        template_id: Optional[str] = None,
         app_id: Optional[str] = None,
         smtp_config_id: Optional[str] = None,
-        metadata: Optional[dict] = None,
-    ) -> list:
-        """Send a batch of rendered emails, reusing an SMTP connection and logging every row."""
+    ) -> dict:
         if not recipients:
             raise ValueError("At least one recipient is required for bulk email sending.")
-
         smtp_config = await self._resolve_smtp_config(app_id=app_id, smtp_config_id=smtp_config_id)
         if not smtp_config:
             raise RuntimeError("No active SMTP configuration found in dashboard settings.")
+        return smtp_config
+
+    async def prepare_bulk_templated(
+        self,
+        template_slug: str,
+        recipients: list,
+        app_id: Optional[str] = None,
+        smtp_config_id: Optional[str] = None,
+    ) -> tuple[dict, str, Callable[[dict], dict]]:
+        """Validate template & SMTP gateway before starting a bulk templated dispatch."""
+        template = await template_service.get_template_by_slug(template_slug)
+        if not template:
+            raise ValueError(f"Template with slug '{template_slug}' not found.")
+        smtp_config = await self._prepare_bulk_smtp(
+            recipients=recipients, app_id=app_id, smtp_config_id=smtp_config_id
+        )
+        return (
+            smtp_config,
+            template["id"],
+            lambda vars_: template_service.render_template(template, vars_),
+        )
+
+    async def prepare_bulk_raw(
+        self,
+        subject: str,
+        html_body: str,
+        text_body: str,
+        recipients: list,
+        app_id: Optional[str] = None,
+        smtp_config_id: Optional[str] = None,
+    ) -> tuple[dict, None, Callable[[dict], dict]]:
+        """Validate Jinja placeholders & SMTP gateway before starting a bulk raw dispatch."""
+        subject_tmpl = JinjaTemplate(subject)
+        html_tmpl = JinjaTemplate(html_body)
+        text_tmpl = JinjaTemplate(text_body or "")
+        smtp_config = await self._prepare_bulk_smtp(
+            recipients=recipients, app_id=app_id, smtp_config_id=smtp_config_id
+        )
+
+        def _render(vars_: dict) -> dict:
+            return {
+                "subject": subject_tmpl.render(**vars_),
+                "html_body": html_tmpl.render(**vars_),
+                "text_body": text_tmpl.render(**vars_),
+            }
+
+        return smtp_config, None, _render
+
+    async def iter_bulk_messages(
+        self,
+        recipients: list,
+        render_fn: Callable[[dict], dict],
+        smtp_config: dict,
+        template_id: Optional[str] = None,
+        app_id: Optional[str] = None,
+        metadata: Optional[dict] = None,
+    ) -> AsyncIterator[dict]:
+        """Yield start, per-recipient progress, and completion events while sending bulk emails."""
+        total = len(recipients)
+        processed = 0
+        sent_count = 0
+        failed_count = 0
+
+        yield {
+            "type": "start",
+            "total": total,
+            "processed": 0,
+            "sent_count": 0,
+            "failed_count": 0,
+        }
 
         smtp, conn_err = await self._connect_bulk_smtp(smtp_config)
-        results = []
-        log_rows = []
-        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        meta = metadata or {}
 
-        for rec in recipients:
-            log_id = str(uuid.uuid4())
-            cc_str = _normalize_recipients(rec.cc)
-            bcc_str = _normalize_recipients(rec.bcc)
+        try:
+            for rec in recipients:
+                log_id = str(uuid.uuid4())
+                now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                cc_str = _normalize_recipients(rec.cc)
+                bcc_str = _normalize_recipients(rec.bcc)
 
-            try:
-                rendered = render_fn(rec.variables or {})
-            except Exception as render_err:
-                err_msg = f"Template rendering failed: {render_err}"
-                log_rows.append(
-                    (
+                try:
+                    rendered = render_fn(rec.variables or {})
+                except Exception as render_err:
+                    err_msg = f"Template rendering failed: {render_err}"
+                    await self._create_log(
                         log_id, app_id, template_id, smtp_config["id"],
                         rec.to_email, rec.to_name, cc_str, bcc_str,
-                        "(Render Error)", "failed", err_msg,
-                        json.dumps(metadata or {}), None, now,
+                        "(Render Error)", "failed", err_msg, meta, now, None,
                     )
-                )
-                results.append(
-                    {
-                        "status": "failed",
-                        "log_id": log_id,
-                        "recipient": rec.to_email,
-                        "message": f"Email failed: {err_msg}",
+                    processed += 1
+                    failed_count += 1
+                    yield {
+                        "type": "progress",
+                        "total": total,
+                        "processed": processed,
+                        "sent_count": sent_count,
+                        "failed_count": failed_count,
+                        "result": {
+                            "status": "failed",
+                            "log_id": log_id,
+                            "recipient": rec.to_email,
+                            "message": f"Email failed: {err_msg}",
+                        },
                     }
+                    continue
+
+                msg = self._build_email_message(
+                    smtp_config=smtp_config,
+                    to_email=rec.to_email,
+                    to_name=rec.to_name,
+                    subject=rendered["subject"],
+                    html_body=rendered["html_body"],
+                    text_body=rendered.get("text_body") or "",
+                    cc_str=cc_str,
+                    bcc_str=bcc_str,
                 )
-                continue
 
-            msg = self._build_email_message(
-                smtp_config=smtp_config,
-                to_email=rec.to_email,
-                to_name=rec.to_name,
-                subject=rendered["subject"],
-                html_body=rendered["html_body"],
-                text_body=rendered.get("text_body") or "",
-                cc_str=cc_str,
-                bcc_str=bcc_str,
-            )
+                status = "sent" if smtp else "failed"
+                err_msg = None if smtp else f"SMTP connection failed: {conn_err}"
+                if smtp:
+                    try:
+                        await smtp.send_message(msg)
+                    except Exception as send_err:
+                        # Attempt one reconnect if the socket dropped mid-batch
+                        if not smtp.is_connected:
+                            smtp, re_err = await self._connect_bulk_smtp(smtp_config)
+                            if smtp:
+                                try:
+                                    await smtp.send_message(msg)
+                                    send_err = None
+                                except Exception as retry_err:
+                                    send_err = retry_err
+                            else:
+                                send_err = re_err or send_err
+                        if send_err is not None:
+                            status = "failed"
+                            err_msg = str(send_err)
 
-            status = "sent" if smtp else "failed"
-            err_msg = None if smtp else f"SMTP connection failed: {conn_err}"
-            if smtp:
-                try:
-                    await smtp.send_message(msg)
-                except Exception as send_err:
-                    # Attempt one reconnect if the socket dropped mid-batch
-                    if not smtp.is_connected:
-                        smtp, re_err = await self._connect_bulk_smtp(smtp_config)
-                        if smtp:
-                            try:
-                                await smtp.send_message(msg)
-                                send_err = None
-                            except Exception as retry_err:
-                                send_err = retry_err
-                        else:
-                            send_err = re_err or send_err
-                    if send_err is not None:
-                        status = "failed"
-                        err_msg = str(send_err)
-
-            log_rows.append(
-                (
+                await self._create_log(
                     log_id, app_id, template_id, smtp_config["id"],
                     rec.to_email, rec.to_name, cc_str, bcc_str,
-                    rendered["subject"], status, err_msg,
-                    json.dumps(metadata or {}), now if status == "sent" else None, now,
+                    rendered["subject"], status, err_msg, meta, now,
+                    now if status == "sent" else None,
                 )
-            )
-            results.append(
-                {
-                    "status": status,
-                    "log_id": log_id,
-                    "recipient": rec.to_email,
-                    "message": "Email sent successfully" if status == "sent" else f"Email failed: {err_msg}",
+
+                processed += 1
+                if status == "sent":
+                    sent_count += 1
+                else:
+                    failed_count += 1
+
+                yield {
+                    "type": "progress",
+                    "total": total,
+                    "processed": processed,
+                    "sent_count": sent_count,
+                    "failed_count": failed_count,
+                    "result": {
+                        "status": status,
+                        "log_id": log_id,
+                        "recipient": rec.to_email,
+                        "message": "Email sent successfully" if status == "sent" else f"Email failed: {err_msg}",
+                    },
                 }
-            )
+        finally:
+            if smtp:
+                try:
+                    await smtp.quit()
+                except Exception:
+                    pass
 
-        if smtp:
-            try:
-                await smtp.quit()
-            except Exception:
-                pass
+        yield {
+            "type": "complete",
+            "total": total,
+            "processed": processed,
+            "sent_count": sent_count,
+            "failed_count": failed_count,
+        }
 
-        if log_rows:
-            async with db_helper.get_db_connection() as db:
-                await db.executemany(
-                    """
-                    INSERT INTO email_logs (
-                        id, app_id, template_id, smtp_config_id, recipient_email, recipient_name,
-                        cc, bcc, subject, status, error_message, metadata, sent_at, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    log_rows,
-                )
-                await db.commit()
-
+    async def _collect_bulk_messages(
+        self,
+        recipients: list,
+        render_fn: Callable[[dict], dict],
+        smtp_config: dict,
+        template_id: Optional[str] = None,
+        app_id: Optional[str] = None,
+        metadata: Optional[dict] = None,
+    ) -> list:
+        results = []
+        async for event in self.iter_bulk_messages(
+            recipients=recipients,
+            render_fn=render_fn,
+            smtp_config=smtp_config,
+            template_id=template_id,
+            app_id=app_id,
+            metadata=metadata,
+        ):
+            if event.get("type") == "progress":
+                results.append(event["result"])
         return results
 
     async def send_bulk_templated(
@@ -511,16 +605,18 @@ class EmailService:
         metadata: Optional[dict] = None,
     ) -> list:
         """Send bulk templated emails reusing a single SMTP connection across recipients."""
-        template = await template_service.get_template_by_slug(template_slug)
-        if not template:
-            raise ValueError(f"Template with slug '{template_slug}' not found.")
-
-        return await self._send_bulk_messages(
+        smtp_config, template_id, render_fn = await self.prepare_bulk_templated(
+            template_slug=template_slug,
             recipients=recipients,
-            render_fn=lambda vars_: template_service.render_template(template, vars_),
-            template_id=template["id"],
             app_id=app_id,
             smtp_config_id=smtp_config_id,
+        )
+        return await self._collect_bulk_messages(
+            recipients=recipients,
+            render_fn=render_fn,
+            smtp_config=smtp_config,
+            template_id=template_id,
+            app_id=app_id,
             metadata=metadata,
         )
 
@@ -535,23 +631,20 @@ class EmailService:
         metadata: Optional[dict] = None,
     ) -> list:
         """Send bulk raw HTML emails, optionally interpolating {{variable}} placeholders."""
-        subject_tmpl = JinjaTemplate(subject)
-        html_tmpl = JinjaTemplate(html_body)
-        text_tmpl = JinjaTemplate(text_body or "")
-
-        def _render(vars_: dict) -> dict:
-            return {
-                "subject": subject_tmpl.render(**vars_),
-                "html_body": html_tmpl.render(**vars_),
-                "text_body": text_tmpl.render(**vars_),
-            }
-
-        return await self._send_bulk_messages(
+        smtp_config, template_id, render_fn = await self.prepare_bulk_raw(
+            subject=subject,
+            html_body=html_body,
+            text_body=text_body,
             recipients=recipients,
-            render_fn=_render,
-            template_id=None,
             app_id=app_id,
             smtp_config_id=smtp_config_id,
+        )
+        return await self._collect_bulk_messages(
+            recipients=recipients,
+            render_fn=render_fn,
+            smtp_config=smtp_config,
+            template_id=template_id,
+            app_id=app_id,
             metadata=metadata,
         )
 
